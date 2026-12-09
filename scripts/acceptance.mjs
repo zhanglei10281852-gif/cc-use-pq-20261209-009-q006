@@ -83,6 +83,103 @@ try {
   assert.ok(BigInt(comparison.frames[0].durationDeltaNs) > 40000000n);
   assert.equal(partial.frames[0].disposition, 'partial-evidence');
   assert.equal(partial.frames[0].symbols, undefined);
+
+  // External evidence package workflow with the real native playback.
+  const vendorCredential = join(directory, 'vendor.cred.json');
+  const credential = cli('mint-credential', vendorCredential);
+  const grantPath = join(directory, 'scope.json');
+  const grantId = 'grnt_' + 'a1b2'.repeat(8);
+  await writeFile(grantPath, JSON.stringify({
+    format: 'venue-grant/1',
+    grantId,
+    credentialId: credential.credentialId,
+    credential: credential.secret,
+    label: 'native-acceptance-review',
+    policy: {
+      frames: [
+        { pid: 1, thread: 1, id: '1' },
+        { pid: 1, thread: 1, id: '2' }
+      ],
+      symbols: symbols.map(symbol => ({ buildId, offset: symbol.offset }))
+    }
+  }));
+  const external = {};
+  for (const [mode, collected] of [['normal', normal], ['slow', slow], ['lost', lost]]) {
+    const packagePath = join(directory, mode + '.external.json');
+    external[mode] = packagePath;
+    const exported = cli('export', collected.bundle, grantPath, '--out', packagePath);
+    assert.equal(exported.state, 'saved');
+    const verified = cli('verify', packagePath, vendorCredential);
+    assert.equal(verified.status, 'verified');
+    assert.equal(verified.grantId, grantId);
+    assert.equal(verified.frameCount, 2);
+  }
+  // Repeated export of the same grant and bundle is byte-identical.
+  const reExported = join(directory, 'normal.external.second.json');
+  assert.equal(cli('export', normal.bundle, grantPath, '--out', reExported).state, 'saved');
+  assert.equal(await readFile(external.normal, 'utf8'), await readFile(reExported, 'utf8'));
+
+  const externalSlow = cli('compare', external.normal, external.slow, vendorCredential);
+  assert.equal(externalSlow.scope.sameGrant, true);
+  assert.equal(externalSlow.scope.authenticated, true);
+  assert.equal(externalSlow.counts.framesMatched, 2);
+  assert.equal(externalSlow.counts.symbolsObserved, 4);
+  const slowFrame = externalSlow.frames.find(row => row.publicFrameId ===
+    cli('show', external.slow, '--credential', vendorCredential).frames[0].publicFrameId);
+  assert.equal(slowFrame.disposition, 'comparable');
+  const blendRow = slowFrame.symbols.find(row => row.disposition === 'observed' &&
+    BigInt(row.deltaNs) > 40000000n);
+  assert.ok(blendRow, 'external compare must expose the observed blend_scene delta via a public handle');
+
+  const externalLost = cli('compare', external.normal, external.lost, vendorCredential);
+  const lostFrame = externalLost.frames[0];
+  assert.equal(lostFrame.disposition, 'partial-evidence');
+  assert.ok(BigInt(lostFrame.durationDeltaNs) > 40000000n,
+    'observed frame duration difference must survive partial evidence');
+  const unverifiable = lostFrame.symbols.filter(row => row.disposition === 'unverifiable');
+  assert.ok(unverifiable.length >= 1, 'missing/withheld routine testimony must be marked unverifiable');
+  assert.ok(unverifiable.every(row => row.deltaNs === null));
+  assert.equal(externalLost.counts.symbolsUnverifiable, unverifiable.length);
+
+  // A second authorization scope cannot correlate the same native symbols.
+  const otherCredentialPath = join(directory, 'other.cred.json');
+  const otherCredential = cli('mint-credential', otherCredentialPath);
+  const otherGrantPath = join(directory, 'other-scope.json');
+  await writeFile(otherGrantPath, JSON.stringify({
+    format: 'venue-grant/1',
+    grantId: 'grnt_' + 'f00d'.repeat(8),
+    credentialId: otherCredential.credentialId,
+    credential: otherCredential.secret,
+    policy: { frames: '*', symbols: '*' }
+  }));
+  const otherSlow = join(directory, 'slow.other-scope.json');
+  assert.equal(cli('export', slow.bundle, otherGrantPath, '--out', otherSlow).state, 'saved');
+  const firstIds = new Set((await readFile(external.slow, 'utf8')).match(/v[fs]_[0-9a-f]{32}/g));
+  const otherIds = new Set((await readFile(otherSlow, 'utf8')).match(/v[fs]_[0-9a-f]{32}/g));
+  for (const id of firstIds) assert.ok(!otherIds.has(id), 'cross-scope public identifier leaked correlation');
+  const crossScope = cli('compare', external.slow, otherSlow, vendorCredential, otherCredentialPath);
+  assert.equal(crossScope.scope.sameGrant, false);
+  assert.equal(crossScope.counts.framesMatched, 0);
+  assert.ok(crossScope.frames.every(row => row.reason === 'cross-scope'));
+  assert.equal(cli('verify', otherSlow, otherCredentialPath).status, 'verified');
+
+  // Venue-side explanation of the external slow package reaches the real load
+  // records and native symbol definitions, and the package never contains the
+  // build id, the component name or the runtime load base.
+  const proof = cli('explain-external', external.slow, join(directory, 'slow.vtr'),
+    join(directory, 'slow.json'), '--grant', grantPath);
+  assert.equal(proof.frames.length, 2);
+  assert.ok(proof.publicIndex.symbols.some(row => row.name === 'blend_scene'));
+  assert.ok(proof.publicIndex.symbols.some(row => row.name === 'prepare_scene'));
+  const realBase = proof.frames[0].mappingTestimony[0].base;
+  assert.ok(/^[0-9a-f]+$/.test(realBase) && realBase.length > 4, 'venue proof keeps the real base internally');
+  const slowPackageText = await readFile(external.slow, 'utf8');
+  for (const secret of [buildId, 'playback', realBase]) {
+    assert.ok(!slowPackageText.includes(secret), 'external package leaked ' + secret.slice(0, 12));
+  }
+  const compareText = JSON.stringify(externalSlow);
+  assert.ok(!compareText.includes(buildId) && !compareText.includes('playback'));
+
   process.stdout.write(JSON.stringify({
     normal: normal.frames.map(({ id, durationNs, verdict }) => ({ id, durationNs, verdict })),
     slow: slow.frames.map(({ id, durationNs, verdict, leadingSymbol }) =>
@@ -90,7 +187,21 @@ try {
     lost: lost.frames.map(({ id, durationNs, verdict, unknownNs }) =>
       ({ id, durationNs, verdict, unknownNs })),
     slowComparison: comparison.frames[0],
-    lostComparison: partial.frames[0]
+    lostComparison: partial.frames[0],
+    external: {
+      verified: { normal: cli('verify', external.normal, vendorCredential).status,
+        slow: cli('verify', external.slow, vendorCredential).status,
+        lost: cli('verify', external.lost, vendorCredential).status },
+      slowCompare: { matched: externalSlow.counts.framesMatched,
+        observedSymbols: externalSlow.counts.symbolsObserved,
+        blendDelta: blendRow.deltaNs,
+        frameDelta: slowFrame.durationDeltaNs },
+      lostCompare: { disposition: lostFrame.disposition,
+        durationDelta: lostFrame.durationDeltaNs,
+        unverifiableSymbols: externalLost.counts.symbolsUnverifiable },
+      crossScope: { sameGrant: crossScope.scope.sameGrant, rows: crossScope.frames.length },
+      explainSymbols: proof.publicIndex.symbols.map(row => ({ id: row.publicSymbolId, name: row.name }))
+    }
   }, null, 2) + '\n');
 } finally {
   await rm(directory, { recursive: true, force: true });

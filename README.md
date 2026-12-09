@@ -21,6 +21,71 @@ node bin/venue-trace.mjs --help
 
 用 `timeline` 按记录顺序分页检查原始轨迹，函数地址以事件当时的映射解析。按线程筛选时仍可看到相应进程的映射和全局丢失。用 `verify` 将报告与原始轨迹及清单一起重放核验。用 `explain` 指定帧时，可以回查真实开闭边界和支撑归因的装载记录。报告用 SHA-256 保护可重放内容的完整性，记录器与符号清单由运营方验证来源。
 
+## 对外取证包与受限对照
+
+面向外部插件维护商的材料走独立的对外子系统：馆内保留原始轨迹、清单、绝对地址、构件名与清单标识；维护商只收到**对外取证包**（`venue-external/1`）和预先线下持有的**核验凭据**（`venue-credential/1`，32 字节随机密钥），在离线环境中用 Node 内置模块完成 `verify` 与 `compare`。
+
+### 馆内签发授权并导出
+
+```sh
+# 1) 生成核验凭据；该文件经带外渠道交给维护商，内容不得进入对外包
+node bin/venue-trace.mjs mint-credential vendor.cred.json
+# 2) 生成馆内授权范围（grant，venue-grant/1）；--all 表示放行报告内全部帧与符号，
+#    但对外标识仍然是按本授权派生的匿名句柄
+node bin/venue-trace.mjs mint-grant scope.json --credential vendor.cred.json \
+  --label acme-review --all
+# 3) 既有内部封存报告 + 授权 -> 对外包
+node bin/venue-trace.mjs analyze capture.vtr manifest.json --out case.bundle.json
+node bin/venue-trace.mjs export case.bundle.json scope.json --out case.external.json
+```
+
+授权文件是馆内工件，策略字段为：
+
+- `grantId`：授权范围标识（`grnt_<hex>`），写入对外包；不同授权范围使用不同命名空间。
+- `credential` / `credentialId`：与维护商凭据同一密钥及其公开编号。
+- `policy.frames`：允许披露的帧坐标 `[{pid, thread, id}]` 显式清单，或 `"*"` 放行全部。
+- `policy.symbols`：允许对照的符号身份 `[{buildId, offset}]`（即内部符号键 `buildId:offset` 的两半）、`"*"` 或省略（放行已放行帧中的全部符号）；`[]` 表示只给帧级耗时、不给符号句柄。
+- `policy.revealNames`：默认 `false`，对外包只含 `vf_<32hex>` 帧句柄与 `vs_<32hex>` 符号句柄，`routineName/componentName` 为 `null`；设为 `true` 时才把授权构件/例程的真实名称作为标签放入包中。
+
+导出是纯函数式确定性投影：相同内部报告与同一 grant 重复导出得到逐字节相同的包与标签。包体用凭据派生的 HMAC-SHA256 密钥对规范化签名；公开句柄由 `HMAC(凭据派生密钥, grantId + 内部坐标/符号键)` 截断生成，因此同一馆内帧/符号在同一授权内跨运行获得稳定句柄，而在两个不同授权范围（即使共用同一凭据）下得到互不相同、无法直接关联的句柄。包内只含相对耗时结论（时长、预算、空闲、未知及原因桶、已授权符号纳秒与 `withheldSymbolNs` 未授权符号合计），不含绝对地址、装载范围、偏移、buildId、构件名、映像 ID、运行 ID 或清单哈希。
+
+### 维护商离线核验与对照
+
+```sh
+node bin/venue-trace.mjs verify case.external.json vendor.cred.json
+node bin/venue-trace.mjs show case.external.json --verdict attributed \
+  --credential vendor.cred.json
+# 同一授权范围下的两份包（如彩排正常段与慢帧段）
+node bin/venue-trace.mjs compare normal.external.json slow.external.json \
+  vendor.cred.json
+```
+
+`verify` 先用凭据校验 HMAC 标签（错误凭据或篡改返回 `EXTERNAL_AUTH_FAILED`），再复核披露帧的时间桶守恒与裁定一致性。`compare` 仅在同一 `grantId` 内按公开句柄匹配：
+
+- 双方都披露的帧给出可证实的 `durationDeltaNs` 与 `idle/unknown` 差；双方都披露的符号给出 `observed` 的 `deltaNs`。
+- 仅一方披露的帧/符号标记为 `unverifiable`，原因为 `frame-not-disclosed` 或 `symbol-not-disclosed`，差值为 `null`；这表示“未披露/证据不全，无法查证”，绝不会被写成 `added`/`missing`、相同或无变化。
+- 证据不完整（未完结或存在未知时间）的匹配帧为 `partial-evidence`/`incomplete`：帧级耗时差仍作为已观察差异给出，符号层逐项标注可否查证；`symbolCoverage` 为 `full` 或 `policy-partial`，后者配合 `withheldSymbolDeltaNs` 表示授权策略保留了未放行符号的合计时间。
+- 两个不同授权范围的包并排对照时 `scope.sameGrant=false`，所有并集句柄返回 `unverifiable/cross-scope` 且不产生任何差值；跨范围对照可分别提供两份凭据：
+
+```sh
+node bin/venue-trace.mjs compare a.external.json b.external.json \
+  cred-a.json cred-b.json
+```
+
+`verify`、`compare`、`show`、`explain` 四个通用子命令会自动识别 `venue-external/1` 包；也可使用显式别名 `verify-external`（`xverify`）、`compare-external`（`xcompare`）、`explain-external`（`xexplain`）、`export-external`、`issue-credential`。
+
+### 馆内用原始轨迹回查对外包
+
+```sh
+node bin/venue-trace.mjs explain-external case.external.json capture.vtr \
+  manifest.json --grant scope.json
+# 等价的自动识别写法：
+node bin/venue-trace.mjs explain case.external.json capture.vtr manifest.json \
+  --grant scope.json
+```
+
+该馆内命令用 grant 凭据验签交付包，再用原始轨迹与清单重新回放并按同一 grant 重建投影，逐字节比对后才输出每个公开结论的对应证词：公开帧句柄 → 内部 `pid/thread/frame id`、开/闭边界记录、相交缺口；公开符号句柄 → 完整内部符号键、映像 `id/name/buildId`、相对偏移与大小、累计纳秒、支撑它的装载记录（记录序号、当时时间、进程、映像、**绝对基址与长度**、对应卸载记录）以及清单中的符号定义。同名例程来自不同构件时，因其 HMAC 输入包含各自 `buildId:offset`，对外句柄不同，馆内回查会分别列出各自的真实装卸与符号证词。包与维护商可见输出中不出现这些馆内标识；馆内 `explain-external` 输出按设计保留它们。
+
 ## 轨迹格式
 
 二进制整数均为无符号小端序。32 字节头依次为 ASCII `VTR1`、uint16 版本（1）、uint16 头长度（32）、uint64 正整数运行 ID、uint32 声明的物理记录数、12 个保留零字节。截断前的完整记录可以读出，超出声明的内容和不合法的完整记录会报错。
